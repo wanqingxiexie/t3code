@@ -10,6 +10,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   type LimitAccount,
+  antigravityModelPool,
+  antigravityPoolWindowId,
+  antigravityWindowPool,
   collectProviderUsageLimits,
   sameUsageLimitCommandCoverage,
   withUsageLimitsCommands,
@@ -18,11 +21,13 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  isScopedUsageWindow,
   paceOf,
   paceRemainingPercent,
   usageLimitDisplayPercent,
   resolveNewThreadModelSelection,
   unshownFailedHubAccounts,
+  windowLimitsModel,
 } from "./usageLimits.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
@@ -1316,5 +1321,59 @@ describe("sameUsageLimitCommandCoverage", () => {
     ];
     expect(sameUsageLimitCommandCoverage(withCodex, withCodexLater)).toBe(true);
     expect(sameUsageLimitCommandCoverage(withCodex, [{ ...base, accounts: [] }])).toBe(false);
+  });
+});
+
+describe("Antigravity pool scoping helpers", () => {
+  const agyModels = [
+    {
+      slug: "gemini-4-hydrogen",
+      aliases: ["antigravity-default"],
+    },
+    {
+      slug: "claude-opus-5-5",
+    },
+    {
+      slug: "gpt-oss-120b",
+    },
+  ] as const;
+
+  it("classifies Antigravity windows and models into gemini vs 3p pools", () => {
+    expect(antigravityWindowPool("gemini-5h")).toBe("gemini");
+    expect(antigravityWindowPool("gemini-weekly")).toBe("gemini");
+    expect(antigravityWindowPool("gemini-pool")).toBe("gemini");
+    expect(antigravityWindowPool("3p-5h")).toBe("3p");
+    expect(antigravityWindowPool("3p-weekly")).toBe("3p");
+    expect(antigravityWindowPool("3p-pool")).toBe("3p");
+    expect(antigravityWindowPool("five_hour")).toBeUndefined();
+
+    expect(antigravityModelPool("gemini-4-hydrogen")).toBe("gemini");
+    expect(antigravityModelPool("antigravity-default", agyModels)).toBe("gemini");
+    expect(antigravityModelPool("claude-opus-5-5")).toBe("3p");
+    expect(antigravityModelPool("gpt-oss-120b")).toBe("3p");
+    expect(antigravityModelPool("unknown-custom-model")).toBeUndefined();
+    expect(antigravityPoolWindowId("3p")).toBe("3p-pool");
+    expect(antigravityPoolWindowId("gemini")).toBe("gemini-pool");
+  });
+
+  it("marks Antigravity pool windows as scoped and limits only matching pool models", () => {
+    expect(isScopedUsageWindow({ id: "3p-5h" })).toBe(true);
+    expect(isScopedUsageWindow({ id: "3p-pool" })).toBe(true);
+    expect(isScopedUsageWindow({ id: "gemini-weekly" })).toBe(true);
+    expect(isScopedUsageWindow({ id: "seven_day_opus" })).toBe(true);
+    expect(isScopedUsageWindow({ id: "five_hour" })).toBe(false);
+
+    expect(windowLimitsModel({ id: "3p-5h" }, null)).toBe(false);
+    expect(windowLimitsModel({ id: "3p-pool" }, null)).toBe(false);
+    expect(windowLimitsModel({ id: "gemini-5h" }, null)).toBe(false);
+
+    expect(windowLimitsModel({ id: "3p-pool" }, "claude-opus-5-5", agyModels)).toBe(true);
+    expect(windowLimitsModel({ id: "3p-pool" }, "gpt-oss-120b", agyModels)).toBe(true);
+    expect(windowLimitsModel({ id: "3p-pool" }, "gemini-4-hydrogen", agyModels)).toBe(false);
+    expect(windowLimitsModel({ id: "3p-pool" }, "antigravity-default", agyModels)).toBe(false);
+
+    expect(windowLimitsModel({ id: "gemini-pool" }, "gemini-4-hydrogen", agyModels)).toBe(true);
+    expect(windowLimitsModel({ id: "gemini-pool" }, "antigravity-default", agyModels)).toBe(true);
+    expect(windowLimitsModel({ id: "gemini-pool" }, "claude-opus-5-5", agyModels)).toBe(false);
   });
 });

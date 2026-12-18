@@ -371,6 +371,7 @@ interface OpenAgyOptions {
   readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
   readonly modelSelection?: ModelSelection;
   readonly initialNativeThreadId?: string;
+  readonly defaultModel?: Effect.Effect<string | undefined>;
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly onSessionEvent?: AntigravityAdapterOptions["onSessionEvent"];
   readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
@@ -399,7 +400,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     instanceId,
     selfInvocation,
     withProcess: (_stop, task) => task,
-    defaultModel: Effect.undefined,
+    defaultModel: options.defaultModel ?? Effect.undefined,
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.supportsNativeGoals ? { supportsNativeGoals: options.supportsNativeGoals } : {}),
     ...(options.onSessionEvent ? { onSessionEvent: options.onSessionEvent } : {}),
@@ -3762,5 +3763,98 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
         );
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
       }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("emits pool-scoped modelCooldown on usage_limit failures for 3p vs gemini models", () =>
+    Effect.gen(function* () {
+      const opusReset = "2026-12-23T08:34:24.000Z";
+      const geminiReset = "2026-12-18T15:00:00.000Z";
+      const poolModels = [
+        ...AGY_MODELS,
+        { modelId: "claude-opus-5-5", name: "Claude Opus 5.5" },
+        { modelId: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      ] as const;
+      const poolRuntime = {
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-4-hydrogen",
+            options: poolModels.map((m) => ({ value: m.modelId, name: m.name })),
+          },
+        ],
+        models: {
+          currentModelId: "gemini-4-hydrogen",
+          availableModels: [...poolModels],
+        },
+      } satisfies FakeAcpRuntimeOptions;
+
+      const opusAgy = yield* openAgyHarness({
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity-test"),
+          model: "claude-opus-5-5",
+        },
+        runtime: poolRuntime,
+        flavorOverrides: {
+          watchPromptOutcome: () =>
+            Effect.succeed(() =>
+              Effect.succeed({
+                failure: {
+                  class: "usage_limit",
+                  message: "You have reached your Antigravity quota for this period.",
+                  code: "QUOTA_EXHAUSTED",
+                  retryable: true,
+                  resetAt: opusReset,
+                },
+                threadDisposition: "reusable" as const,
+              }),
+            ),
+        },
+      });
+      const opusTurn = yield* opusAgy.thread.turn("run opus");
+      assert.equal(opusTurn.terminal.status, "failed");
+      if (opusTurn.terminal.status === "failed") {
+        assert.equal(opusTurn.terminal.failure.class, "usage_limit");
+        assert.deepEqual(opusTurn.terminal.modelCooldown, {
+          resetAt: opusReset,
+          windowId: "3p-pool",
+        });
+      }
+
+      const defaultGeminiAgy = yield* openAgyHarness({
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("antigravity-test"),
+          model: "antigravity-default",
+        },
+        defaultModel: Effect.succeed("gemini-4-hydrogen"),
+        runtime: poolRuntime,
+        flavorOverrides: {
+          watchPromptOutcome: () =>
+            Effect.succeed(() =>
+              Effect.succeed({
+                failure: {
+                  class: "usage_limit",
+                  message: "You have reached your Antigravity quota for this period.",
+                  code: "QUOTA_EXHAUSTED",
+                  retryable: true,
+                  resetAt: geminiReset,
+                },
+                threadDisposition: "reusable" as const,
+              }),
+            ),
+        },
+      });
+      const geminiTurn = yield* defaultGeminiAgy.thread.turn("run default gemini");
+      assert.equal(geminiTurn.terminal.status, "failed");
+      if (geminiTurn.terminal.status === "failed") {
+        assert.equal(geminiTurn.terminal.failure.class, "usage_limit");
+        assert.deepEqual(geminiTurn.terminal.modelCooldown, {
+          resetAt: geminiReset,
+          windowId: "gemini-pool",
+        });
+      }
+    }).pipe(Effect.provide(layerSession)),
   );
 });

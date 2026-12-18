@@ -3,14 +3,20 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  type ServerProvider,
   ThreadId,
   TurnItemId,
   VcsProcessExitError,
 } from "@t3tools/contracts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
+import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -20,13 +26,18 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as SqlError from "effect/sql/SqlError";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as Calls from "../../testkit/story/Calls.ts";
+import * as StubAdapter from "../../testkit/story/StubAdapter.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -184,6 +195,386 @@ it.effect(
         DelegateLaunches.layer.pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty)),
       ),
     ),
+);
+
+const makeAntigravityTestLayer = (input: {
+  readonly instanceId: ProviderInstanceId;
+  readonly snapshotRef: { current: ServerProvider };
+  readonly changes?: PubSub.PubSub<ReadonlyArray<ServerProvider>>;
+}) => {
+  const driver = ProviderDriverKind.make("antigravity");
+  const snapshot: ManagedServerProvider = {
+    resolveMaintenance: () => Effect.succeed({ provider: driver, packageName: null, update: null }),
+    getSnapshot: Effect.sync(() => input.snapshotRef.current),
+    refresh: Effect.sync(() => input.snapshotRef.current),
+    streamChanges: Stream.empty,
+    applyUsageLimits: () => Effect.void,
+  };
+  const instance: ProviderInstance = {
+    instanceId: input.instanceId,
+    driverKind: driver,
+    continuationIdentity: { driverKind: driver, continuationKey: input.instanceId },
+    displayName: undefined,
+    enabled: true,
+    auth: {
+      credentialBinding: { owner: "t3", key: "agy-test-profile" },
+      start: () => Effect.die("unused"),
+      complete: () => Effect.die("unused"),
+      cancel: () => Effect.die("unused"),
+      logout: () => Effect.die("unused"),
+      subscribe: () => Stream.empty,
+    },
+    snapshot,
+    orchestrationAdapter: StubAdapter.make({
+      key: input.instanceId,
+      config: { driver },
+      calls: Calls.make(Quiescence.makeController().tracker),
+      turns: new Map(),
+    }),
+    textGeneration: TextGenerationOperations.fromRunner("antigravity-test", () =>
+      Effect.die("unused"),
+    ),
+  };
+  const instanceRegistry = Layer.effect(
+    ProviderInstanceRegistry.ProviderInstanceRegistry,
+    Effect.map(ProviderInstanceRegistry.ProviderInstanceRegistry, (empty) =>
+      ProviderInstanceRegistry.ProviderInstanceRegistry.of({
+        ...empty,
+        listInstances: Effect.succeed([instance]),
+        getInstance: (id) => Effect.succeed(id === input.instanceId ? instance : undefined),
+      }),
+    ),
+  ).pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty));
+  const providerRegistry = Layer.effect(
+    ProviderRegistry.ProviderRegistry,
+    Effect.map(ProviderRegistry.ProviderRegistry, (empty) =>
+      ProviderRegistry.ProviderRegistry.of({
+        ...empty,
+        getProviders: Effect.sync(() => [input.snapshotRef.current]),
+        streamChanges: input.changes ? Stream.fromPubSub(input.changes) : Stream.empty,
+      }),
+    ),
+  ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+  const deps = Layer.merge(instanceRegistry, providerRegistry);
+  return DelegateLaunches.layer.pipe(Layer.provide(deps), Layer.provideMerge(deps));
+};
+
+const antigravityTestSnapshot = (
+  instanceId: ProviderInstanceId,
+  usageLimits?: ServerProvider["usageLimits"],
+): ServerProvider => ({
+  instanceId,
+  driver: ProviderDriverKind.make("antigravity"),
+  enabled: true,
+  installed: true,
+  status: "ready",
+  auth: { status: "authenticated", type: "oauth-personal" },
+  version: null,
+  checkedAt: "2026-12-18T12:00:00.000Z",
+  models: [
+    {
+      slug: "gemini-4-hydrogen",
+      name: "Gemini 4 Hydrogen",
+      isCustom: false,
+      aliases: ["antigravity-default"],
+      capabilities: null,
+    },
+    { slug: "gemini-4-neon", name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+    { slug: "claude-opus-5-5", name: "Claude Opus 5.5", isCustom: false, capabilities: null },
+    { slug: "gpt-oss-120b", name: "GPT OSS 120B", isCustom: false, capabilities: null },
+  ],
+  slashCommands: [],
+  skills: [],
+  ...(usageLimits ? { usageLimits } : {}),
+});
+
+it.effect(
+  "antigravity claude-opus-5-5 usage_limit (even unscoped or restored) leaves gemini delegates unblocked",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("antigravity_test_20");
+      const snapshotRef = {
+        current: antigravityTestSnapshot(instanceId, {
+          checkedAt: "2026-12-18T12:00:00.000Z",
+          windows: [],
+          needsUsageAccess: true,
+        }),
+      };
+      yield* Effect.gen(function* () {
+        const launches = yield* DelegateLaunches.DelegateLaunches;
+        const now = yield* DateTime.now;
+        const sevenDayReset = DateTime.formatIso(DateTime.add(now, { days: 7 }));
+        const slot = { capacity: 4, release: Effect.void };
+
+        // 1. Live turn failure with pool-scoped modelCooldown (matches AntigravityAdapter output).
+        yield* launches.observe(
+          instanceId,
+          {
+            id: TurnItemId.make("opus-limit"),
+            providerThreadId,
+            startedAt: now,
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              code: "QUOTA_EXHAUSTED",
+              message: "You have reached your Antigravity quota for this period.",
+              retryable: true,
+              resetAt: sevenDayReset,
+            },
+            updatedAt: now,
+          },
+          {
+            timedRetries: new Map(),
+            model: "claude-opus-5-5",
+            modelCooldown: {
+              model: "claude-opus-5-5",
+              resetAt: sevenDayReset,
+              windowId: "3p-pool",
+            },
+          },
+        );
+
+        const blocks = yield* launches.quotaBlocks;
+        assert.deepEqual(blocks, [
+          [instanceId, "claude-opus-5-5"],
+          [instanceId, "gpt-oss-120b"],
+        ]);
+
+        const started: string[] = [];
+        const gemini = yield* Effect.forEach(
+          ["gemini-4-hydrogen", "gemini-4-neon", "antigravity-default"],
+          (model, index) =>
+            Effect.gen(function* () {
+              const attempt = RunAttemptId.make(`gemini-${index}`);
+              const { valid } = yield* launches.acquire(instanceId, threadId, attempt, slot, model);
+              assert.isTrue(yield* valid);
+              started.push(model);
+              yield* launches.finish(attempt, true);
+            }).pipe(Effect.scoped),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.forkScoped);
+
+        const opusAttempt = RunAttemptId.make("opus-waiting");
+        const opusWaiter = Effect.gen(function* () {
+          const { valid } = yield* launches.acquire(
+            instanceId,
+            threadId,
+            opusAttempt,
+            slot,
+            "claude-opus-5-5",
+          );
+          assert.isTrue(yield* valid);
+          started.push("claude-opus-5-5");
+          yield* launches.finish(opusAttempt, true);
+        }).pipe(Effect.scoped, Effect.forkScoped);
+        yield* opusWaiter;
+
+        yield* TestClock.adjust(1);
+        yield* Fiber.join(gemini);
+        assert.sameMembers(started, ["gemini-4-hydrogen", "gemini-4-neon", "antigravity-default"]);
+
+        // 2. Startup recovery replay (`restoring`) and unscoped fallback observation must also keep gemini unblocked.
+        yield* launches.observe(instanceId, {
+          resetAt: sevenDayReset,
+          model: "claude-opus-5-5",
+          updatedAt: DateTime.add(now, { seconds: 1 }),
+        });
+        yield* launches.observe(
+          instanceId,
+          {
+            id: TurnItemId.make("gpt-unscoped-limit"),
+            providerThreadId,
+            startedAt: now,
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              code: "RESOURCE_EXHAUSTED",
+              message: "Quota exhausted",
+              retryable: true,
+              resetAt: sevenDayReset,
+            },
+            updatedAt: DateTime.add(now, { seconds: 2 }),
+          },
+          { timedRetries: new Map(), model: "gpt-oss-120b" },
+        );
+
+        const geminiAfterRestoreAttempt = RunAttemptId.make("gemini-after-restore");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { valid } = yield* launches.acquire(
+              instanceId,
+              threadId,
+              geminiAfterRestoreAttempt,
+              slot,
+              "gemini-4-hydrogen",
+            );
+            assert.isTrue(yield* valid);
+            started.push("gemini-after-restore");
+            yield* launches.finish(geminiAfterRestoreAttempt, true);
+          }),
+        );
+        assert.include(started, "gemini-after-restore");
+        assert.notInclude(started, "claude-opus-5-5");
+
+        for (let day = 0; day < 7; day++) {
+          yield* TestClock.adjust("1 day");
+        }
+        yield* TestClock.adjust(10);
+        assert.include(started, "claude-opus-5-5");
+      }).pipe(Effect.provide(makeAntigravityTestLayer({ instanceId, snapshotRef })));
+    }),
+);
+
+it.effect(
+  "antigravity usage snapshots isolate 3p-5h and 3p-weekly from gemini and clear when all 3p buckets recover",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("antigravity_test_12");
+      const snapshotRef = {
+        current: antigravityTestSnapshot(instanceId, {
+          checkedAt: "2026-12-18T12:00:00.000Z",
+          windows: [],
+          needsUsageAccess: true,
+        }),
+      };
+      const changes = yield* PubSub.unbounded<ReadonlyArray<ServerProvider>>();
+      yield* Effect.gen(function* () {
+        const launches = yield* DelegateLaunches.DelegateLaunches;
+        const now = yield* DateTime.now;
+        const reset7d = DateTime.formatIso(DateTime.add(now, { days: 7 }));
+        const slot = { capacity: 4, release: Effect.void };
+
+        yield* launches.observe(
+          instanceId,
+          {
+            id: TurnItemId.make("opus-3p-limit"),
+            providerThreadId,
+            startedAt: now,
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              code: "QUOTA_EXHAUSTED",
+              message: "Quota exhausted",
+              retryable: true,
+              resetAt: reset7d,
+            },
+            updatedAt: now,
+          },
+          {
+            timedRetries: new Map(),
+            model: "claude-opus-5-5",
+            modelCooldown: {
+              model: "claude-opus-5-5",
+              resetAt: reset7d,
+              windowId: "3p-pool",
+            },
+          },
+        );
+
+        const completed: string[] = [];
+        const waitingOpus = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const attempt = RunAttemptId.make("opus-waiting-snapshot");
+            const { valid } = yield* launches.acquire(
+              instanceId,
+              threadId,
+              attempt,
+              slot,
+              "claude-opus-5-5",
+            );
+            assert.isTrue(yield* valid);
+            completed.push("claude-opus-5-5");
+            yield* launches.finish(attempt, true);
+          }),
+        ).pipe(Effect.forkScoped);
+
+        // Snapshot 1: 3p-5h refilled (0%), 3p-weekly still spent (100%), gemini-5h at 0%.
+        // 3p hold must remain active while gemini stays runnable.
+        snapshotRef.current = antigravityTestSnapshot(instanceId, {
+          checkedAt: DateTime.formatIso(DateTime.add(now, { minutes: 1 })),
+          windows: [
+            {
+              id: "3p-5h",
+              kind: "session",
+              label: "Claude/GPT · 5-hour",
+              usedPercent: 0,
+              resetsAt: reset7d,
+            },
+            {
+              id: "3p-weekly",
+              kind: "weekly",
+              label: "Claude/GPT · Weekly",
+              usedPercent: 100,
+              resetsAt: reset7d,
+            },
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini · 5-hour",
+              usedPercent: 0,
+              resetsAt: reset7d,
+            },
+          ],
+        });
+        yield* PubSub.publish(changes, [snapshotRef.current]);
+        yield* TestClock.adjust(10);
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const attempt = RunAttemptId.make("gemini-runs-with-3p-weekly-full");
+            const { valid } = yield* launches.acquire(
+              instanceId,
+              threadId,
+              attempt,
+              slot,
+              "gemini-4-hydrogen",
+            );
+            assert.isTrue(yield* valid);
+            completed.push("gemini-4-hydrogen");
+            yield* launches.finish(attempt, true);
+          }),
+        );
+        assert.deepEqual(completed, ["gemini-4-hydrogen"]);
+
+        // Snapshot 2: Both 3p buckets recover while gemini-5h reaches 100%.
+        // Opus must wake up while gemini-4-hydrogen now blocks.
+        snapshotRef.current = antigravityTestSnapshot(instanceId, {
+          checkedAt: DateTime.formatIso(DateTime.add(now, { minutes: 2 })),
+          windows: [
+            {
+              id: "3p-5h",
+              kind: "session",
+              label: "Claude/GPT · 5-hour",
+              usedPercent: 0,
+              resetsAt: reset7d,
+            },
+            {
+              id: "3p-weekly",
+              kind: "weekly",
+              label: "Claude/GPT · Weekly",
+              usedPercent: 0,
+              resetsAt: reset7d,
+            },
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini · 5-hour",
+              usedPercent: 100,
+              resetsAt: reset7d,
+            },
+          ],
+        });
+        yield* PubSub.publish(changes, [snapshotRef.current]);
+        yield* TestClock.adjust(10);
+        yield* Fiber.join(waitingOpus);
+        assert.deepEqual(completed, ["gemini-4-hydrogen", "claude-opus-5-5"]);
+        assert.deepEqual(yield* launches.quotaBlocks, [
+          [instanceId, "gemini-4-hydrogen"],
+          [instanceId, "antigravity-default"],
+          [instanceId, "gemini-4-neon"],
+        ]);
+      }).pipe(Effect.provide(makeAntigravityTestLayer({ instanceId, snapshotRef, changes })));
+    }),
 );
 
 const lockedIndexMessage =

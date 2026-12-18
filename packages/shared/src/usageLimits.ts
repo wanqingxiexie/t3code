@@ -42,11 +42,54 @@ export function claudeScopedWindowId(displayName: string): string {
   return `${SCOPED_WINDOW_PREFIX}${scopeToken(displayName)}`;
 }
 
-/** A model-scoped weekly allowance blocks only its own model; an unknown model is not blocked. */
+export type AntigravityQuotaPool = "gemini" | "3p";
+
+export function antigravityWindowPool(windowId: string): AntigravityQuotaPool | undefined {
+  const pool = windowId.match(/^(gemini|3p)(?:-|$)/)?.[1];
+  return pool === "gemini" || pool === "3p" ? pool : undefined;
+}
+
+export function antigravityModelPool(
+  model: string,
+  models?: ReadonlyArray<{
+    readonly slug: string;
+    readonly aliases?: ReadonlyArray<string> | undefined;
+  }>,
+): AntigravityQuotaPool | undefined {
+  // A saved default is an alias of the model the instance advertises as its default.
+  const slug = models?.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
+  const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
+  if (family === "gemini") return "gemini";
+  if (family === "claude" || family === "gpt") return "3p";
+  return undefined;
+}
+
+export function antigravityPoolWindowId(pool: AntigravityQuotaPool): string {
+  return `${pool}-pool`;
+}
+
+/** Whether a usage window restricts a subset of models or pools rather than the whole account. */
+export function isScopedUsageWindow(window: Pick<ServerProviderUsageWindow, "id">): boolean {
+  return (
+    window.id.startsWith(SCOPED_WINDOW_PREFIX) || antigravityWindowPool(window.id) !== undefined
+  );
+}
+
+/** A model- or pool-scoped allowance blocks only its own scope; an unknown model is not blocked. */
 export function windowLimitsModel(
   window: Pick<ServerProviderUsageWindow, "id">,
   model: string | null,
+  models?: ReadonlyArray<{
+    readonly slug: string;
+    readonly aliases?: ReadonlyArray<string> | undefined;
+  }>,
 ): boolean {
+  const antigravityPool = antigravityWindowPool(window.id);
+  if (antigravityPool !== undefined) {
+    if (model === null) return false;
+    const modelPool = antigravityModelPool(model, models);
+    return modelPool === undefined || modelPool === antigravityPool;
+  }
   if (!window.id.startsWith(SCOPED_WINDOW_PREFIX)) return true;
   return model !== null && scopeToken(model).includes(window.id.slice(SCOPED_WINDOW_PREFIX.length));
 }
@@ -118,16 +161,10 @@ export function exhaustedUsageWindow(
     }
     case "antigravity": {
       // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
-      // A saved default is an alias of the model the instance advertises as its default.
-      const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
-      const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
+      const modelPool = antigravityModelPool(model, provider.models);
       return exhausted.find((window) => {
-        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
-        return (
-          pool === undefined ||
-          family === undefined ||
-          (pool === "gemini") === (family === "gemini")
-        );
+        const pool = antigravityWindowPool(window.id);
+        return pool === undefined || modelPool === undefined || pool === modelPool;
       });
     }
     case "opencode":

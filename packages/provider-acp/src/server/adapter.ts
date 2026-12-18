@@ -496,6 +496,18 @@ export interface AcpAdapterFlavor {
     sessionId: string,
     turnStart?: AcpPromptOutcomeCheck,
   ) => Effect.Effect<AcpPromptOutcomeCheck>;
+  readonly usageLimitCooldown?: (input: {
+    readonly failure: OrchestrationV2ProviderFailure;
+    readonly modelSelection: ModelSelection;
+    readonly executedModel: string | undefined;
+  }) => Effect.Effect<
+    | {
+        readonly resetAt: string | null;
+        readonly windowId?: string;
+        readonly accountResetAt?: string | null;
+      }
+    | undefined
+  >;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
    * Runs before attachment paths, T3 instructions and native slash-command detection,
@@ -11548,6 +11560,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               (followsAgentWorkState &&
                 rootSessionId !== null &&
                 hasWorkingDescendant(rootSessionId)));
+          const terminalFailure =
+            settledStatus === "failed"
+              ? (failure ?? makeProviderFailure({ class: "provider_error" }))
+              : undefined;
+          const modelCooldown =
+            terminalFailure?.class === "usage_limit" && flavor.usageLimitCooldown !== undefined
+              ? yield* flavor.usageLimitCooldown({
+                  failure: terminalFailure,
+                  modelSelection: context.input.modelSelection,
+                  executedModel,
+                })
+              : undefined;
           yield* emitProviderEvent(
             settledStatus === "failed"
               ? {
@@ -11562,7 +11586,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   ),
                   status: settledStatus,
                   ...(childTurnsContinue ? { childTurnsContinue: true } : {}),
-                  failure: failure ?? makeProviderFailure({ class: "provider_error" }),
+                  failure: terminalFailure!,
+                  ...(modelCooldown === undefined ? {} : { modelCooldown }),
                   ...(context.providerRetry === undefined
                     ? {}
                     : {

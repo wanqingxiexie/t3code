@@ -13,7 +13,14 @@ import {
   usageReports,
   workspaceUsage,
 } from "@t3tools/provider-core/server/usageLimits";
-import { exhaustedUsageWindow, windowLimitsModel } from "@t3tools/shared/usageLimits";
+import {
+  antigravityModelPool,
+  antigravityPoolWindowId,
+  antigravityWindowPool,
+  exhaustedUsageWindow,
+  isScopedUsageWindow,
+  windowLimitsModel,
+} from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -213,6 +220,54 @@ function updateLogin(account: Account, report: UsageReport) {
   account.login = { auth: switched ? auth : { ...previous?.auth, ...auth }, at };
 }
 
+function isActiveExhaustedWindow(window: ServerProviderUsageWindow, now: number) {
+  if ((window.usedPercent ?? 0) < 100) return false;
+  if (!window.resetsAt) return true;
+  const reset = Date.parse(window.resetsAt);
+  return !Number.isFinite(reset) || reset > now;
+}
+
+function latestExhaustedWindow(
+  windows: ReadonlyArray<ServerProviderUsageWindow>,
+  now: number,
+): ServerProviderUsageWindow | undefined {
+  let picked: ServerProviderUsageWindow | undefined;
+  let pickedReset = -1;
+  for (const candidate of windows) {
+    if (!isActiveExhaustedWindow(candidate, now)) continue;
+    const parsed = Date.parse(candidate.resetsAt ?? "");
+    const reset = Number.isFinite(parsed) ? parsed : 0;
+    if (!picked || reset > pickedReset) {
+      picked = candidate;
+      pickedReset = reset;
+    }
+  }
+  return picked;
+}
+
+function scopedQuotaWindow(
+  windows: ReadonlyArray<ServerProviderUsageWindow>,
+  model: NonNullable<QuotaHold["model"]>,
+  providerModels: ServerProvider["models"] | undefined,
+  now: number,
+): ServerProviderUsageWindow | undefined {
+  if (typeof model === "string") {
+    const matching = windows.filter(
+      (candidate) =>
+        isScopedUsageWindow(candidate) && windowLimitsModel(candidate, model, providerModels),
+    );
+    return latestExhaustedWindow(matching, now) ?? matching[0];
+  }
+  const pool = antigravityWindowPool(model.id);
+  if (pool !== undefined) {
+    const matching = windows.filter(
+      (candidate) => candidate.id === model.id || antigravityWindowPool(candidate.id) === pool,
+    );
+    return latestExhaustedWindow(matching, now) ?? matching[0];
+  }
+  return windows.find((candidate) => candidate.id === model.id);
+}
+
 function reconcileQuota(
   hold: QuotaHold,
   reports: readonly UsageReport[],
@@ -244,11 +299,7 @@ function reconcileQuota(
     const window =
       model === undefined
         ? exhaustedUsageWindow(provider, now, null)
-        : usageLimits.windows.find((candidate) =>
-            typeof model === "string"
-              ? !windowLimitsModel(candidate, null) && windowLimitsModel(candidate, model)
-              : candidate.id === model.id,
-          );
+        : scopedQuotaWindow(usageLimits.windows, model, provider.models, now);
     // A workspace lists its Go plan and all budgets. A gateway needs an explicit refill.
     if (model !== undefined && !window && !workspace) continue;
     if (confirmed) confirmedAt = Date.parse(usageLimits.checkedAt);
@@ -312,7 +363,11 @@ function limit(account: Account, now: number, until = now) {
   });
 }
 
-function modelBlocked({ modelResets }: Account, model: string | undefined) {
+function modelBlocked(
+  { modelResets }: Account,
+  model: string | undefined,
+  models?: ServerProvider["models"],
+) {
   return (
     model &&
     modelResets.size &&
@@ -322,18 +377,22 @@ function modelBlocked({ modelResets }: Account, model: string | undefined) {
         .some(
           ({ model: window }) =>
             typeof window === "object" &&
-            (window.modelIds?.includes(model) ?? windowLimitsModel(window, model)),
+            (window.modelIds?.includes(model) ?? windowLimitsModel(window, model, models)),
         ))
   );
 }
 
-function nextJob(account: Account, waiting: ReadonlySet<string>) {
+function nextJob(
+  account: Account,
+  waiting: ReadonlySet<string>,
+  modelsFor: (instanceId: ProviderInstanceId) => ServerProvider["models"] | undefined,
+) {
   // Siblings can inherit different rotation positions when two login queues merge.
   const heads = new Map<ThreadId, Job>();
   let retry: Job | undefined;
   for (const job of account.pending) {
     if (job.checkout && waiting.has(job.checkout)) continue;
-    if (modelBlocked(account, job.model)) continue;
+    if (modelBlocked(account, job.model, modelsFor(job.instanceId))) continue;
     if (job.grantOrder !== undefined) {
       if (job.grantOrder < (retry?.grantOrder ?? Infinity)) retry = job;
       continue;
@@ -396,6 +455,8 @@ const make = Effect.gen(function* () {
     yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
   );
   const accounts = new Map<string, Account>();
+  const modelsByInstance = new Map<ProviderInstanceId, ServerProvider["models"]>();
+  const modelsFor = (instanceId: ProviderInstanceId) => modelsByInstance.get(instanceId);
   const knownAccounts = new WeakMap<ProviderInstance, string>();
   const wake = yield* Queue.sliding<void>(1);
   const signal = Queue.offer(wake, undefined).pipe(Effect.asVoid);
@@ -406,13 +467,18 @@ const make = Effect.gen(function* () {
     const instance = yield* instances.getInstance(id);
     const binding = instance?.auth?.credentialBinding;
     const individual = `instance:\0${id}`;
+    if (cached) modelsByInstance.set(id, cached.models);
     if (instance?.driverKind === "opencode") return { key: `opencode:\0${id}`, provider: cached };
     if (!instance || !binding) return { key: individual, provider: cached };
     const shared = `binding:\0${instance.driverKind}\0${binding.owner}\0${instance.usageLimitKey ?? binding.key}`;
-    if (binding.owner === "t3")
-      return { key: shared, provider: cached ?? (yield* instance.snapshot.getSnapshot) };
+    if (binding.owner === "t3") {
+      const provider = cached ?? (yield* instance.snapshot.getSnapshot);
+      modelsByInstance.set(id, provider.models);
+      return { key: shared, provider };
+    }
     // The driver can confirm a new login before registry enrichment finishes.
     const provider = yield* instance.snapshot.getSnapshot;
+    modelsByInstance.set(id, provider.models);
     const known = knownAccounts.get(instance);
     let { auth } = provider;
     // A failed probe omits the auth type. Keep the last known override for
@@ -484,6 +550,7 @@ const make = Effect.gen(function* () {
   ) {
     const sources = new Map<ProviderInstanceId, { key: string; provider: ServerProvider }>();
     for (const snapshot of snapshots) {
+      modelsByInstance.set(snapshot.instanceId, snapshot.models);
       const { key, provider } = yield* accountKey(snapshot.instanceId, snapshot);
       sources.set(snapshot.instanceId, { key, provider: provider ?? snapshot });
     }
@@ -579,7 +646,7 @@ const make = Effect.gen(function* () {
       for (const window of usageLimits.windows) {
         if (window.usedPercent < 100 || modelResets.has(window.id)) continue;
         const budget = provider.driver === "opencode" && (window.modelIds || window.providerIds);
-        if (!budget && windowLimitsModel(window, null)) continue;
+        if (!budget && !isScopedUsageWindow(window)) continue;
         // Claude can publish a rejected window before the terminal identifies
         // the model. Match both the family and reset before using older evidence.
         if (Date.parse(usageLimits.checkedAt) <= since) {
@@ -590,7 +657,7 @@ const make = Effect.gen(function* () {
               (candidate) =>
                 typeof candidate.model === "string" &&
                 candidate.reset === Date.parse(window.resetsAt ?? "") &&
-                windowLimitsModel(window, candidate.model),
+                windowLimitsModel(window, candidate.model, provider.models),
             );
           if (hold) modelResets.set(window.id, { ...hold, model: window });
           continue;
@@ -715,7 +782,7 @@ const make = Effect.gen(function* () {
           continue;
         }
       }
-      const job = nextJob(account, waiting);
+      const job = nextJob(account, waiting, modelsFor);
       if (!job) continue;
       const local = starting.get(account) ?? 0;
       if (occupied >= job.slot.capacity || local >= job.slot.capacity) continue;
@@ -759,10 +826,12 @@ const make = Effect.gen(function* () {
           if (!account?.modelResets.size) continue;
         }
         // A delegate's run keeps the model name its parent typed, which can be an alias.
-        for (const { slug, aliases = [] } of (yield* snapshot.getSnapshot).models)
+        const { models } = yield* snapshot.getSnapshot;
+        modelsByInstance.set(instanceId, models);
+        for (const { slug, aliases = [] } of models)
           for (const model of [slug, ...aliases]) {
             const pool = accounts.get(launchKey(key, model));
-            if (pool && (quotaDeadline(pool.quota) > now || modelBlocked(pool, model)))
+            if (pool && (quotaDeadline(pool.quota) > now || modelBlocked(pool, model, models)))
               blocked.push([instanceId, model]);
           }
       }
@@ -832,7 +901,7 @@ const make = Effect.gen(function* () {
             !launch ||
             launch.phase === "stale" ||
             account.quota?.reset ||
-            modelBlocked(account, model)
+            modelBlocked(account, model, current.provider?.models ?? modelsFor(instanceId))
           )
             return false;
           if (launch.phase === "starting") return true;
@@ -877,25 +946,50 @@ const make = Effect.gen(function* () {
     observe: Effect.fn("DelegateLaunches.observe")(function* (instanceId, item, context) {
       const timing = retryAt(item, context?.rateLimited === true, context?.timedRetries);
       if (!timing) return;
-      const modelCooldown = context?.modelCooldown;
       const { at, until } = timing;
-      const reset = modelCooldown
-        ? Date.parse(modelCooldown.accountResetAt ?? "") || 0
-        : timing.reset;
       const now = yield* Clock.currentTimeMillis;
       const restoring = "resetAt" in item;
-      const instance = restoring ? yield* instances.getInstance(instanceId) : undefined;
+      const explicitCooldown = context?.modelCooldown;
+      const instance =
+        restoring || !explicitCooldown ? yield* instances.getInstance(instanceId) : undefined;
       // Claude can report a known account limit alongside an undated model limit.
       if (restoring && !item.resetAt && instance?.driverKind !== "claudeAgent") return;
-      const checkQuota =
-        restoring ||
-        reset > now ||
-        modelCooldown?.accountResetAt === null ||
-        (!modelCooldown && "failure" in item && item.failure.class === "usage_limit");
       const snapshots = providers ? yield* providers.getProviders : [];
       const { latest, sources } = yield* accountSnapshots(snapshots);
       const source = sources.get(instanceId) ?? (yield* accountKey(instanceId));
-      const key = launchKey(source.key, restoring ? item.model : context?.model);
+      const knownModels =
+        source.provider?.models ??
+        modelsFor(instanceId) ??
+        (instance?.driverKind === "antigravity"
+          ? (yield* instance.snapshot.getSnapshot).models
+          : undefined);
+      if (knownModels) modelsByInstance.set(instanceId, knownModels);
+      const observedModel = restoring ? item.model : context?.model;
+      const antigravityPool =
+        instance?.driverKind === "antigravity" &&
+        !explicitCooldown &&
+        observedModel !== undefined &&
+        (restoring || ("failure" in item && item.failure.class === "usage_limit"))
+          ? antigravityModelPool(observedModel, knownModels)
+          : undefined;
+      const modelCooldown =
+        explicitCooldown ??
+        (antigravityPool === undefined
+          ? undefined
+          : {
+              model: observedModel!,
+              resetAt: "resetAt" in item ? item.resetAt : (item.failure.resetAt ?? null),
+              windowId: antigravityPoolWindowId(antigravityPool),
+            });
+      const reset = modelCooldown
+        ? Date.parse(modelCooldown.accountResetAt ?? "") || 0
+        : timing.reset;
+      const checkQuota =
+        (restoring && !modelCooldown) ||
+        reset > now ||
+        modelCooldown?.accountResetAt === null ||
+        (!modelCooldown && "failure" in item && item.failure.class === "usage_limit");
+      const key = launchKey(source.key, observedModel);
       const current = latest.get(key);
       const account = accountFor(key);
       for (const report of current ?? []) updateLogin(account, report);
@@ -927,12 +1021,21 @@ const make = Effect.gen(function* () {
         at,
         reset: restoring ? 0 : reset,
       };
-      if (modelCooldown?.resetAt) {
-        const { model, resetAt, windowId } = modelCooldown;
-        const end = Date.parse(resetAt);
+      if (modelCooldown) {
+        const { model, resetAt, windowId, accountResetAt } = modelCooldown;
+        const end = resetAt
+          ? Date.parse(resetAt)
+          : accountResetAt === undefined && !restoring
+            ? until
+            : 0;
         const id = windowId ?? model;
         if (end > Math.max(now, account.modelResets.get(id)?.reset ?? 0))
-          account.modelResets.set(id, { model: windowId ? { id } : model, reset: end, at, auth });
+          account.modelResets.set(id, {
+            model: windowId ? { id } : model,
+            reset: end,
+            at,
+            auth: restoring ? undefined : auth,
+          });
       }
       if (current) reconcileModels(account, current, now, at);
       if (!checkQuota) return yield* signal;

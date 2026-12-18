@@ -5,6 +5,7 @@ import {
   type ProviderSetupError,
 } from "@t3tools/contracts";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { antigravityModelPool, antigravityPoolWindowId } from "@t3tools/shared/usageLimits";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -453,6 +454,23 @@ export function makeAntigravityAcpAdapterFlavor(
     supportsImagePrompts: true,
     compactViaAdvertisedCommand: true,
     requiresSignIn: isAntigravitySignInRequiredError,
+    usageLimitCooldown: Effect.fn("AntigravityAdapter.usageLimitCooldown")(function* ({
+      failure,
+      modelSelection,
+      executedModel,
+    }) {
+      const candidateModel =
+        executedModel ??
+        (modelSelection.model === ANTIGRAVITY_DEFAULT_MODEL
+          ? yield* options.defaultModel
+          : modelSelection.model);
+      const pool = candidateModel === undefined ? undefined : antigravityModelPool(candidateModel);
+      if (pool === undefined) return undefined;
+      return {
+        resetAt: failure.resetAt ?? null,
+        windowId: antigravityPoolWindowId(pool),
+      };
+    }),
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
